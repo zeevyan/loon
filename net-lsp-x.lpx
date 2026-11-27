@@ -1,5 +1,5 @@
 #!name = 网络信息 𝕏
-#!desc = 显示当前网络、入口节点与落地节点的运营商信息；节点域名可用指定 DNS 解析
+#!desc = 显示当前网络、入口节点与落地节点的运营商信息；节点域名可用指定 DNS 解析，并支持 [Host] 映射
 #!author = zeev
 #!icon = network
 #!system = iOS,iPadOS,macOS
@@ -11,7 +11,7 @@
 #
 # 1) 本文件是「独立可用」的完整插件。若你已有一个正在跑的 net-lsp-x 插件，
 #    请只把下面 [Argument] 整段合并进去，并在原有 [Script] 行末尾补上
-#    argument=[{SERVER_DNS},{DNS},...]，不要两个插件同时启用。
+#    argument=[{SERVER_DNS},{HOST},...]，不要两个插件同时启用。
 #
 # 2) script-path 用 jsDelivr 绝对地址，插件单独导入即可自动拉取脚本，
 #    不需要把 .js 与 .lpx 放在同一目录，也不会再出现「导入后脚本为空」。
@@ -24,6 +24,18 @@
 #    刚改完脚本要马上看到效果，就把 [Script] 里的地址临时换成 raw 备源。
 #
 # 3) 本插件是纯脚本插件，不需要 [Mitm] / [Rewrite]。
+#
+# 4) 关于 [Host] 映射：
+#    Loon 解析节点域名时是「先查 [Host]，再查 DNS」。但脚本运行在沙箱里，
+#    读不到 Loon 的主配置文件，所以主配置 [Host] 段的映射脚本看不见，
+#    会退化成普通 DNS 解析 —— 一旦域名被污染，查到的入口 IP 就是错的。
+#
+#    解决办法：把主配置 [Host] 段里跟节点域名有关的那几行，原样粘到
+#    下面的「Host 映射」参数里（多条用分号 ; 隔开）。脚本会优先按它解析，
+#    命中后不再查 DNS，与 Loon 的行为保持一致。
+#
+#    另外脚本也会尝试从 $config.getConfig() 里自动读取 host 字段
+#    （部分 Loon 版本提供）；能读到就无需手动填，读不到会在日志里写明。
 # ─────────────────────────────────────────────────────────────
 
 [Argument]
@@ -33,6 +45,15 @@
 # 想和 Loon 连接节点时用同一个 DNS，就把订阅里 server-dns 的值抄过来。
 # 注意：这是 $dns.query 的单次查询覆盖，不会改动 Loon 的全局 DNS 列表。
 SERVER_DNS = input,"",tag=节点DNS,desc=解析节点域名用，填订阅里的 server-dns 值，如 223.5.5.5，可留空
+
+# ══════════ Host 映射（优先级最高）══════════
+# 把主配置 [Host] 段里与节点域名相关的行粘进来，写法与 Loon 完全一致：
+#   node.example.com = 1.2.3.4          命中后直接当 IP 用，不再查 DNS
+#   node.example.com = edge.example.cn  当别名域名继续解析
+#   node.example.com = server:8.8.4.4   用指定 DNS 解析该域名
+#   *.example.com = 1.2.3.4             通配，匹配所有子域名
+# 多条用分号 ; 隔开。留空则只用 DNS 解析。
+HOST = input,"",tag=Host映射,desc=主配置 [Host] 段内容，如 node.example.com = 1.2.3.4；多条用分号隔开，可留空
 
 # ══════════ 兜底解析接口 ══════════
 # 前面的 DNS 都拿不到真实 IP 时才会用到。可填 ali / tencent / cf / google，
@@ -56,7 +77,7 @@ EVENT_DELAY = input,"3",tag=网络变化延迟秒
 
 [Script]
 # 长按节点 / 策略组触发的通用脚本（绝对地址，导入即用）
-generic script-path=https://cdn.jsdelivr.net/gh/zeevyan/loon@main/net-lsp-x.js,tag=网络信息,img-url=network,timeout=30,enable=true,argument=[{SERVER_DNS},{DNS},{ORG},{ASN},{MASK},{PRIVACY},{NOTIFY},{IPV6},{TIMEOUT},{RETRIES},{RETRY_DELAY},{ENTRANCE_DELAY},{EVENT_DELAY}]
+generic script-path=https://cdn.jsdelivr.net/gh/zeevyan/loon@main/net-lsp-x.js,tag=网络信息,img-url=network,timeout=30,enable=true,argument=[{SERVER_DNS},{HOST},{DNS},{ORG},{ASN},{MASK},{PRIVACY},{NOTIFY},{IPV6},{TIMEOUT},{RETRIES},{RETRY_DELAY},{ENTRANCE_DELAY},{EVENT_DELAY}]
 
 # 新版语法（Loon 3.5.1 (983)+）等价写法，二选一，不要同时启用：
 # generic then script("https://cdn.jsdelivr.net/gh/zeevyan/loon@main/net-lsp-x.js") with tag="网络信息", img_url="network", timeout=30

@@ -1472,6 +1472,129 @@ const DOMAIN_RESOLVERS = {
     return answers[answers.length - 1]
   },
 }
+
+// ══════════════════════════════════════════════════════════════
+// [Host] 映射（对应 Loon 主配置 / 插件里的 [Host] 段）
+//
+// Loon 解析节点域名的顺序是「Host 映射 → DNS」，命中 Host 就不再查 DNS。
+// 但脚本运行在沙箱里，读不到 Loon 的主配置文件，所以映射只能从两处拿：
+//   1) 脚本参数 HOST —— 把主配置 [Host] 段整段粘进来，优先级最高
+//   2) $config.getConfig() —— 新版本 Loon 若在配置摘要里带 host 字段，自动读取
+//
+// 支持的写法与 Loon 完全一致：
+//   node.example.com = 1.2.3.4           → 直接当 IP 用（不再查 DNS）
+//   node.example.com = edge.example.cn   → 当别名域名继续解析（最多 3 跳）
+//   node.example.com = server:8.8.4.4    → 用指定 DNS 解析该域名
+//   *.example.com = 1.2.3.4              → 通配，匹配子域名
+//   node.example.com = ip-mode:v4-only   → 与地址无关，忽略
+// ══════════════════════════════════════════════════════════════
+function normalizeHostKey(key) {
+  return String(key || '')
+    .trim()
+    .replace(/^["'[]+|["'\]]+$/g, '')
+    .replace(/^host\s*[:：]\s*/i, '')
+    .toLowerCase()
+    .replace(/\.$/, '')
+}
+// 把 [Host] 段文本解析成 { 域名: { value, source } }
+// 分隔符支持换行和分号，注释支持 # 和 //，等号兼容全角 ＝
+function parseHostMap(text, source = 'HOST') {
+  const map = {}
+  const lines = String(text || '')
+    .split(/[\n;]+/)
+    .map(i => i.trim())
+    .filter(Boolean)
+  for (const line of lines) {
+    const raw = line
+      .replace(/\s*(\/\/|#).*$/, '')
+      .trim()
+      .replace(/^\[?\s*host\s*\]?\s*$/i, '')
+    if (!raw) continue
+    const idx = raw.search(/[=＝]/)
+    if (idx < 0) continue
+    const key = normalizeHostKey(raw.slice(0, idx))
+    const value = raw
+      .slice(idx + 1)
+      .trim()
+      .replace(/^["']+|["']+$/g, '')
+    if (!key || !value) continue
+    map[key] = { value, source }
+  }
+  return map
+}
+// 从 Loon 配置摘要里找 host 映射（不同版本字段名可能不同，全部试一遍）
+function getHostMapFromConfig() {
+  const map = {}
+  try {
+    if (typeof $config === 'undefined' || typeof $config.getConfig !== 'function') return map
+    const raw = $config.getConfig()
+    const conf = typeof raw === 'string' ? JSON.parse(raw || '{}') : raw || {}
+    const keys = Object.keys(conf || {})
+    if (!keys.length) return map
+    $.log(`Loon 配置摘要字段: ${keys.join(', ')}`)
+    const hit = keys.find(k => /^(host|hosts|hostmap|host_map|dns_host|dnshost)$/i.test(k))
+    if (!hit) return map
+    const val = conf[hit]
+    const source = `配置.${hit}`
+    if (typeof val === 'string') {
+      Object.assign(map, parseHostMap(val, source))
+    } else if (Array.isArray(val)) {
+      for (const item of val) {
+        if (typeof item === 'string') Object.assign(map, parseHostMap(item, source))
+        else if (item && typeof item === 'object') {
+          const k = item.domain || item.host || item.name || item.key
+          const v = item.ip || item.value || item.target || item.address
+          if (k && v) map[normalizeHostKey(k)] = { value: String(v), source }
+        }
+      }
+    } else if (val && typeof val === 'object') {
+      for (const [k, v] of Object.entries(val)) {
+        if (v === null || v === undefined) continue
+        const value = typeof v === 'object' ? v.ip || v.value || v.target || v.address : v
+        if (value !== undefined && value !== null && String(value).trim()) {
+          map[normalizeHostKey(k)] = { value: String(value).trim(), source }
+        }
+      }
+    }
+  } catch (e) {
+    $.logErr(`读取 Loon 配置里的 Host 映射失败: ${e.message || e}`)
+  }
+  return map
+}
+// 合并两处来源：脚本参数 HOST 覆盖配置里的同名条目
+let HOST_MAP_CACHE = null
+function getHostMap() {
+  if (HOST_MAP_CACHE) return HOST_MAP_CACHE
+  const fromConfig = getHostMapFromConfig()
+  const fromArg = parseHostMap(
+    $.lodash_get(arg, 'HOST') || $.lodash_get(arg, 'HOST_MAP') || '',
+    '脚本参数 HOST'
+  )
+  HOST_MAP_CACHE = { ...fromConfig, ...fromArg }
+  const keys = Object.keys(HOST_MAP_CACHE)
+  if (keys.length) {
+    $.log(`Host 映射表(${keys.length} 条): ${$.toStr(HOST_MAP_CACHE)}`)
+  } else {
+    $.log('未配置 Host 映射, 节点域名按普通 DNS 解析')
+  }
+  return HOST_MAP_CACHE
+}
+// 精确匹配优先, 其次通配 (*.example.com 匹配其所有子域名)
+function matchHostMap(map, domain) {
+  const d = normalizeHostKey(domain)
+  if (!d) return null
+  if (map[d]) return { domain: d, ...map[d] }
+  let best = null
+  for (const key of Object.keys(map)) {
+    if (!key.startsWith('*.')) continue
+    const suffix = key.slice(1)
+    if (d.length > suffix.length && d.endsWith(suffix)) {
+      if (!best || key.length > best.domain.length) best = { domain: key, ...map[key] }
+    }
+  }
+  return best
+}
+
 // 使用 Loon 自身的 DNS 解析域名
 // - 默认（不传 server）：使用 Loon 配置的 DNS 服务器（dns-server / doh-server ...），即「服务器 DNS」
 // - server = 'system'：使用系统 DNS
@@ -1537,7 +1660,7 @@ function getServerDnsList() {
     .map(i => i.trim())
     .filter(i => i)
 }
-async function resolveDomain(domain) {
+async function resolveDomain(domain, { depth = 0 } = {}) {
   let IPv4
   let IPv6
   if (isIPv4(domain)) {
@@ -1545,6 +1668,30 @@ async function resolveDomain(domain) {
   } else if (isIPv6(domain)) {
     IPv6 = domain
   } else {
+    // ① Host 映射优先：与 Loon 的解析顺序一致，命中就不再查 DNS
+    let hostServer = ''
+    const mapping = matchHostMap(getHostMap(), domain)
+    if (mapping) {
+      const value = String(mapping.value || '').trim()
+      if (isIP(value)) {
+        $.log(`Host 映射命中: ${domain} = ${value} (来源: ${mapping.source})`)
+        return isIPv4(value)
+          ? { IP: value, IPv4: value, IPv6: '' }
+          : { IP: value, IPv4: '', IPv6: value }
+      }
+      if (/^server\s*:/i.test(value)) {
+        hostServer = value.replace(/^server\s*:/i, '').trim()
+        $.log(`Host 映射命中: ${domain} 指定 DNS ${hostServer} (来源: ${mapping.source})`)
+      } else if (/^ip-mode\s*:/i.test(value)) {
+        $.log(`Host 映射 ${domain} = ${value} 只影响 IP 模式, 与地址解析无关, 忽略`)
+      } else if (depth < 3) {
+        $.log(`Host 映射命中: ${domain} ➟ ${value} (别名域名, 来源: ${mapping.source})`)
+        return resolveDomain(value, { depth: depth + 1 })
+      } else {
+        $.logErr(`Host 映射 ${domain} = ${value} 别名层数过多, 停止递归`)
+      }
+    }
+
     // 节点域名解析用的 DNS（对应 Loon 节点/订阅里的 server-dns，Loon 3.5.2 (996)+）
     // - SERVER_DNS / NODE_DNS="223.5.5.5,https://…"  → 指定节点 DNS（可多个，逗号分隔）
     // - Loon 注入的 nodeInfo 里带 server-dns 时会自动使用
@@ -1553,8 +1700,12 @@ async function resolveDomain(domain) {
     const dnsArg = $.lodash_get(arg, 'DNS')
     if ($.isLoon() && typeof $dns !== 'undefined' && typeof $dns?.query === 'function') {
       const serverDnsList = getServerDnsList()
-      // 配了 server-dns 就只试这些（与 Loon 的解析顺序一致：用了节点 DNS 后失败不回落全局 DNS）
-      const candidates = serverDnsList.length ? serverDnsList : ['']
+      // Host 里写了 server:xxx 时先用它, 失败再回落到节点 DNS
+      const candidates = hostServer
+        ? [hostServer, ...serverDnsList.filter(i => i !== hostServer)]
+        : serverDnsList.length
+          ? serverDnsList
+          : ['']
       for (const server of candidates) {
         const tag = server ? `节点 DNS(${server})` : 'Loon 默认 DNS'
         const res = await resolveDomainLoon(domain, server ? { server } : {})
